@@ -32,6 +32,7 @@ yarn-error.log*
 
 # env files (can opt-in for committing if needed)
 .env*
+!.env.example
 
 # vercel
 .vercel
@@ -39,3 +40,22 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+/src/generated/prisma
+
+# prisma generated client
+/src/generated/
+
+# agent skill files downloaded by `prisma init` (third-party, not project code)
+/.agents/
+/.claude/
+/.windsurf/
+/skills-lock.json
+
+# playwright
+/test-results/
+/playwright-report/
+/playwright/.cache/
+
+# Playwright MCP session output
+.playwright-mcp/

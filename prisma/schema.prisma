@@ -1,0 +1,380 @@
+// SupportFlow AI — multi-tenant customer support platform
+//
+// Tenancy model: every tenant-owned row carries `organizationId`.
+// Child rows (Message, TicketEvent, DocumentChunk, ...) store it redundantly so
+// every query can be filtered by tenant without a join, and so a bug in one
+// join can never leak another tenant's rows.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ─── Enums ──────────────────────────────────────────────────────────────────
+
+enum Role {
+  OWNER
+  ADMIN
+  AGENT
+  CUSTOMER
+}
+
+enum TicketStatus {
+  OPEN
+  IN_PROGRESS
+  WAITING
+  RESOLVED
+  CLOSED
+}
+
+enum TicketPriority {
+  LOW
+  MEDIUM
+  HIGH
+  URGENT
+}
+
+enum TicketChannel {
+  WIDGET
+  DASHBOARD
+}
+
+enum MessageAuthorType {
+  CUSTOMER
+  AGENT
+  AI
+  SYSTEM
+}
+
+enum TicketEventType {
+  CREATED
+  STATUS_CHANGED
+  PRIORITY_CHANGED
+  ASSIGNED
+  UNASSIGNED
+  AI_HANDOFF
+  AGENT_TAKEOVER
+  ARCHIVED
+  RESTORED
+}
+
+enum DocumentStatus {
+  PROCESSING
+  READY
+  FAILED
+}
+
+enum NotificationType {
+  TICKET_ASSIGNED
+  TICKET_REPLY
+  HANDOFF_REQUESTED
+  INVITATION_ACCEPTED
+}
+
+enum FeedbackRating {
+  HELPFUL
+  NOT_HELPFUL
+}
+
+// ─── Identity & tenancy ─────────────────────────────────────────────────────
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  passwordHash String
+  image        String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  memberships       Membership[]
+  invitationsSent   Invitation[]     @relation("InvitedBy")
+  ticketsAsCustomer Ticket[]         @relation("TicketCustomer")
+  ticketsAssigned   Ticket[]         @relation("TicketAssignee")
+  messages          Message[]
+  ticketEvents      TicketEvent[]
+  documents         Document[]
+  notifications     Notification[]
+  aiFeedback        AiFeedback[]
+  auditLogs         AuditLog[]
+}
+
+model Organization {
+  id   String @id @default(cuid())
+  name String
+  slug String @unique
+
+  // Per-tenant sequential ticket numbers (#1, #2, ...). Incremented inside the
+  // same transaction that creates the ticket.
+  ticketCounter Int @default(0)
+
+  // Workspace settings
+  aiEnabled    Boolean @default(true)
+  supportEmail String?
+  brandColor   String? // hex, e.g. "#0F766E"
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  memberships   Membership[]
+  invitations   Invitation[]
+  tickets       Ticket[]
+  messages      Message[]
+  ticketEvents  TicketEvent[]
+  documents     Document[]
+  chunks        DocumentChunk[]
+  notifications Notification[]
+  aiFeedback    AiFeedback[]
+  auditLogs     AuditLog[]
+}
+
+/// The join between a user and a tenant. The role lives here, not on User:
+/// one person can be OWNER of one workspace and CUSTOMER of another.
+model Membership {
+  id             String   @id @default(cuid())
+  userId         String
+  organizationId String
+  role           Role
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, organizationId])
+  @@index([organizationId, role])
+}
+
+model Invitation {
+  id             String    @id @default(cuid())
+  organizationId String
+  email          String
+  role           Role
+  /// SHA-256 of the invite token. The raw token is only ever in the invite link.
+  tokenHash      String    @unique
+  invitedById    String?
+  expiresAt      DateTime
+  acceptedAt     DateTime?
+  revokedAt      DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  invitedBy    User?        @relation("InvitedBy", fields: [invitedById], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, email])
+}
+
+// ─── Tickets & conversations ────────────────────────────────────────────────
+
+model Ticket {
+  id             String         @id @default(cuid())
+  organizationId String
+  number         Int
+  subject        String
+  status         TicketStatus   @default(OPEN)
+  priority       TicketPriority @default(MEDIUM)
+  channel        TicketChannel  @default(WIDGET)
+
+  customerId String
+  assigneeId String?
+
+  /// Set when the AI could not answer from the knowledge base.
+  needsHuman      Boolean   @default(false)
+  /// Set once an agent takes over; AI stops auto-replying after this.
+  agentTakeoverAt DateTime?
+
+  firstResponseAt DateTime? // first AGENT or AI reply — drives avg response time
+  lastMessageAt   DateTime  @default(now())
+  resolvedAt      DateTime?
+  closedAt        DateTime?
+  archivedAt      DateTime? // soft delete
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  customer     User          @relation("TicketCustomer", fields: [customerId], references: [id], onDelete: Restrict)
+  assignee     User?         @relation("TicketAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
+  messages     Message[]
+  events       TicketEvent[]
+  aiFeedback   AiFeedback[]
+
+  @@unique([organizationId, number])
+  @@index([organizationId, status, lastMessageAt])
+  @@index([organizationId, assigneeId])
+  @@index([organizationId, priority])
+  @@index([organizationId, createdAt])
+  @@index([organizationId, customerId])
+}
+
+model Message {
+  id             String            @id @default(cuid())
+  organizationId String
+  ticketId       String
+  authorType     MessageAuthorType
+  authorId       String? // null for AI and SYSTEM messages
+  body           String
+  /// Internal notes are visible to OWNER/ADMIN/AGENT only, never to customers.
+  isInternal     Boolean           @default(false)
+  /// AI answers only: [{ documentId, chunkId, title, snippet }], built from
+  /// the chunks actually retrieved — never from model output.
+  sources        Json?
+  readAt         DateTime? // read by the other side of the conversation
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  ticket       Ticket       @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  author       User?        @relation(fields: [authorId], references: [id], onDelete: SetNull)
+  aiFeedback   AiFeedback[]
+
+  @@index([ticketId, createdAt])
+  @@index([organizationId, createdAt])
+}
+
+/// Append-only activity history for a ticket.
+model TicketEvent {
+  id             String          @id @default(cuid())
+  organizationId String
+  ticketId       String
+  actorId        String? // null when the system or AI acted
+  type           TicketEventType
+  fromValue      String?
+  toValue        String?
+  metadata       Json?
+  createdAt      DateTime        @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  ticket       Ticket       @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  actor        User?        @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([ticketId, createdAt])
+  @@index([organizationId, type, createdAt])
+}
+
+// ─── Knowledge base (RAG) ───────────────────────────────────────────────────
+
+model Document {
+  id             String         @id @default(cuid())
+  organizationId String
+  title          String
+  fileName       String
+  mimeType       String
+  sizeBytes      Int
+  /// SHA-256 of the file bytes; blocks re-uploading the same file to one org.
+  contentHash    String
+  status         DocumentStatus @default(PROCESSING)
+  error          String?
+  chunkCount     Int            @default(0)
+  /// Provider/model that produced the stored vectors, e.g. "gemini:gemini-embedding-001".
+  /// Vectors from different models aren't comparable, so search skips mismatches.
+  embeddingModel String?
+  uploadedById   String?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  organization Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  uploadedBy   User?           @relation(fields: [uploadedById], references: [id], onDelete: SetNull)
+  chunks       DocumentChunk[]
+
+  @@unique([organizationId, contentHash])
+  @@index([organizationId, status])
+}
+
+/// One retrievable piece of a document. `embedding` is a pgvector column;
+/// Prisma cannot query it, so similarity search uses parameterised raw SQL
+/// that always includes `WHERE "organizationId" = $1`.
+model DocumentChunk {
+  id             String                      @id @default(cuid())
+  organizationId String
+  documentId     String
+  index          Int
+  content        String
+  /// Section path the chunk came from, e.g. "Billing › Refunds". Shown in citations.
+  heading        String?
+  /// 1-based PDF page the chunk starts on; null for text and Markdown.
+  pageNumber     Int?
+  tokenEstimate  Int
+  /// gemini-embedding-001 truncated to 768 dims (Matryoshka); see lib/ai.
+  embedding      Unsupported("vector(768)")?
+  createdAt      DateTime                    @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  document     Document     @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@unique([documentId, index])
+  @@index([organizationId])
+}
+
+model AiFeedback {
+  id             String         @id @default(cuid())
+  organizationId String
+  ticketId       String
+  messageId      String
+  userId         String
+  rating         FeedbackRating
+  comment        String?
+  createdAt      DateTime       @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  ticket       Ticket       @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  message      Message      @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([messageId, userId])
+  @@index([organizationId, createdAt])
+}
+
+// ─── Platform ───────────────────────────────────────────────────────────────
+
+model Notification {
+  id             String           @id @default(cuid())
+  organizationId String
+  userId         String
+  type           NotificationType
+  title          String
+  body           String?
+  link           String?
+  readAt         DateTime?
+  createdAt      DateTime         @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, organizationId, readAt])
+}
+
+model AuditLog {
+  id             String   @id @default(cuid())
+  organizationId String?
+  actorId        String?
+  action         String // e.g. "member.role_changed", "document.deleted"
+  entityType     String
+  entityId       String?
+  metadata       Json?
+  ipAddress      String?
+  userAgent      String?
+  createdAt      DateTime @default(now())
+
+  organization Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  actor        User?         @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, createdAt])
+  @@index([actorId, createdAt])
+}
+
+/// Fixed-window rate limiter stored in Postgres, so no Redis is required.
+/// key = "<scope>:<identifier>", e.g. "ai-answer:org_123:user_456".
+model RateLimitBucket {
+  key         String   @id
+  windowStart DateTime
+  count       Int
+  updatedAt   DateTime @updatedAt
+
+  @@index([updatedAt])
+}

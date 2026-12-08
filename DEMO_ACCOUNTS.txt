@@ -1,0 +1,52 @@
+SupportFlow AI - Demo Accounts
+==============================
+
+App URL (local):  http://localhost:3000
+Password for ALL accounts:  Demo@12345
+
+
+ACME CLOUD (main demo workspace)
+--------------------------------
+Role       Email                   What they can do
+Owner      owner@acme.test         Everything, incl. workspace settings and managing admins
+Admin      admin@acme.test         Team, settings, knowledge base uploads, archive tickets
+Agent      agent@acme.test         Ticket inbox, replies, internal notes, assignment, KB search
+Agent      agent2@acme.test        Same as agent (useful for testing assignment)
+Customer   customer@acme.test      Customer portal: open conversations, get AI answers, rate them
+Customer   customer2@acme.test     Second customer (can't see the first customer's tickets)
+
+
+GLOBEX RETAIL (second workspace, isolated from Acme)
+----------------------------------------------------
+Role       Email
+Owner      owner@globex.test
+Agent      agent@globex.test
+Customer   customer@globex.test
+
+Globex exists to show tenant isolation: signed in as a Globex user,
+you can't see any Acme tickets, documents or team members.
+
+
+QUICK DEMO PATHS
+----------------
+1. Customer + AI:   sign in as customer@acme.test -> New conversation ->
+                    ask "How long do card refunds take?" -> AI answers with a source
+2. Agent inbox:     sign in as agent@acme.test -> Tickets -> "Needs a person" view
+3. Knowledge base:  sign in as admin@acme.test -> Knowledge -> "Ask the knowledge base"
+4. Isolation:       sign in as owner@globex.test -> no Acme data anywhere
+5. Analytics:       sign in as owner@acme.test -> Analytics -> 30 days of history:
+                    share handled by the AI alone, reply times, ratings,
+                    handoff reasons, questions the docs didn't answer
+6. Live updates:    open a ticket as agent@acme.test in one browser and reply as
+                    customer@acme.test in another (private window): the reply
+                    shows up within ~10 seconds, and the bell counts new alerts
+
+Extra customers behind the analytics history (same password, rarely needed):
+meera@ / vikram@ / sara@ / dev@acme-customers.test
+
+
+NOTES
+-----
+- These accounts are created by:  npm run db:seed
+  Running it again resets all demo data to this starting state.
+- For local demos only. Don't use this shared password on a public deployment.
