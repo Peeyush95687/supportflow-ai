@@ -1,17 +1,19 @@
 # SupportFlow AI
 
 AI-powered, multi-tenant customer support platform. Companies get isolated
-workspaces with ticketing, team roles, a customer chat widget, and an AI agent
+workspaces with ticketing, team roles, a customer support portal, and an AI agent
 that answers from the company's own documents (RAG) and hands off to a human
 when it doesn't know.
 
-> **Status:** Phase 6 of 7 complete. Workspaces, roles and tenant isolation;
-> the ticket workflow (inbox, assignment, internal notes, activity history,
+> **Status:** feature-complete. Workspaces, roles and tenant isolation; the
+> ticket workflow (inbox, assignment, internal notes, activity history,
 > customer portal); a knowledge base (PDF/Markdown upload, chunking, pgvector
 > search); the AI assistant (grounded answers with citations, human handoff,
-> customer feedback); and analytics, notifications and live updates. All
-> covered by security tests.
-> See [Roadmap](#roadmap).
+> customer feedback); and analytics, notifications and live updates. Covered
+> by unit, integration (cross-tenant security) and browser tests, run in CI.
+>
+> **Docs:** [Architecture](docs/architecture.md) · [Database design](docs/database.md) ·
+> [Deploy to Vercel](#deploy-to-vercel)
 
 ## Tech stack
 
@@ -259,6 +261,7 @@ the analytics page has real data to show. It's deterministic: every
 | `npm run typecheck` | Generate route types, then `tsc --noEmit` |
 | `npm test` | Unit tests (Vitest) |
 | `npm run test:integration` | Security and AI tests against a running server (set `TEST_BASE_URL`) |
+| `npm run test:e2e` | Playwright browser tests, desktop and mobile (set `E2E_BASE_URL`, or it starts `npm start` on port 3100) |
 | `npm run ai:check` | Verify the Gemini key, available models, embeddings and answers |
 | `npm run knowledge:reindex` | Embed knowledge documents not yet indexed with the current model (keeps all other data) |
 | `npm run lint` | ESLint |
@@ -277,31 +280,64 @@ prisma/
   seed.ts                demo tenants
 prisma.config.ts         Prisma CLI config (uses DIRECT_URL)
 src/
-  app/                   routes: (auth), dashboard, inbox, tickets, knowledge,
-                         team, settings, widget-demo, api/
+  app/
+    (auth)/              login, signup
+    (app)/               staff: dashboard, tickets, knowledge, analytics,
+                         team, settings
+    support/             customer portal: conversations with the AI and team
+    onboarding/ invite/  first workspace, invitation acceptance
+    api/                 REST route handlers
+  actions/               server actions for forms
   components/            ui/ (shadcn), plus one folder per feature
   lib/
     env.ts               Zod-validated server env (server-only)
     db/                  Prisma client + adapter selection
-    auth/ tenant/ ai/ validation/   (Phases 2–5)
+    auth/ tenant/        session → membership → role; RBAC rules
+    ai/ knowledge/       Gemini client, answer validation, chunking, extraction
+    tickets/ validation/ pure workflow rules, Zod schemas
   services/              business logic; route handlers stay thin
   generated/prisma/      generated client (gitignored)
-tests/                   Vitest + Playwright (Phase 7)
-docs/                    architecture and database notes
+proxy.ts                 signed-out redirect (UX only; every route re-checks)
+tests/
+  unit/                  Vitest, pure functions
+  integration/           Vitest against a running server: security, AI, live
+  e2e/                   Playwright: journeys, responsive, console errors
+docs/                    architecture.md, database.md
+.github/workflows/ci.yml lint, types, all three suites on every push
 ```
 
 UI components never query the database. Route handlers and server actions
 validate input, resolve the tenant from the session, then call a service.
 
-## Running the security tests
+## Tests
 
 ```bash
-# Offline AI, so the suite needs no API key and gives the same results every run
+npm test                                   # unit tests, no database needed
+
+# Integration and browser tests run against a real server and the seeded
+# demo data. Offline AI, so they need no API key and give the same results
+# every run. Note: db:seed resets the two demo workspaces.
 AI_PROVIDER=offline npm run db:seed
 npm run build && AI_PROVIDER=offline npm start
 # in another terminal:
 TEST_BASE_URL=http://localhost:3000 npm run test:integration
+npx playwright install chromium            # once
+E2E_BASE_URL=http://localhost:3000 npm run test:e2e
 ```
+
+To run them next to `npm run dev` without disturbing it, build into another
+folder and serve on another port:
+`NEXT_DIST_DIR=.next-ci npm run build`, then
+`NEXT_DIST_DIR=.next-ci AI_PROVIDER=offline npm start -- -p 3100`.
+
+After testing, put Gemini embeddings back with `npm run knowledge:reindex`
+(or re-seed without `AI_PROVIDER=offline`).
+
+**CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs lint, the
+type check and all three suites on every push and pull request, against a
+throwaway `pgvector/pgvector` Postgres container. It needs no secrets.
+
+### What the security suite checks
 
 The suite signs in as real demo users and tries to cross tenants: forged
 workspace cookies, other tenants' member and invitation IDs, privilege
@@ -319,6 +355,57 @@ notify staff, only the ticket's customer can rate an answer, and the AI stays
 quiet after a takeover, after an agent replies, or when switched off.
 Everything the suites create is deleted afterwards.
 
+The browser suite (Playwright, desktop 1440 px and Pixel 7) covers sign-in,
+sign-out and role-based landing pages; the full journey of a customer asking a
+question, the AI answering with a source, an agent replying and the customer
+seeing it; internal notes staying hidden from customers; another workspace's
+ticket URL showing not-found; and every main page rendering with one `h1`, a
+skip link, no horizontal overflow and no console errors.
+
+## Deploy to Vercel
+
+Everything runs on free tiers: Vercel Hobby, Neon Free and the Gemini free
+quota (see the limits below).
+
+1. **Database.** Create the Neon project as in
+   [Getting started](#2-create-the-neon-database) (or use a separate Neon
+   branch for production). From your machine, with that project's URLs in
+   `.env`:
+   ```bash
+   npm run db:deploy     # create the tables (and the pgvector extension)
+   npm run db:seed       # optional: the demo workspaces and accounts below
+   ```
+2. **Import the repository.** At <https://vercel.com/new>, import the GitHub
+   repository. Vercel detects Next.js; keep the default build settings
+   (`npm install` runs `prisma generate`, then `next build`).
+3. **Environment variables** (Project → Settings → Environment Variables):
+
+   | Name | Value |
+   |---|---|
+   | `DATABASE_URL` | Neon **pooled** URL (host contains `-pooler`) |
+   | `AUTH_SECRET` | A new random value, not the one from your `.env` |
+   | `GEMINI_API_KEY` | Your key from <https://aistudio.google.com/apikey> |
+   | `APP_URL` | `https://<your-project>.vercel.app` |
+
+   Leave `AI_PROVIDER` unset (Gemini). `DIRECT_URL` is only needed if Vercel
+   runs migrations (below).
+4. **Region.** Project → Settings → Functions → set the region closest to your
+   Neon region. Every request makes several database round trips, so this
+   matters more than anything else for speed.
+5. **Deploy**, then open `https://<your-project>.vercel.app/api/health`: it
+   should return `{"status":"ok","database":"up",...}`. Sign in with a demo
+   account.
+
+**Schema changes later.** Run `npm run db:deploy` against production before
+the code that needs it goes live. To have Vercel do it instead, add
+`DIRECT_URL` and set the Build Command to `npm run db:deploy && npm run build`.
+Preview deployments then migrate the same database, so use a separate Neon
+branch for previews if you do this.
+
+**If the demo was seeded before `GEMINI_API_KEY` was set**, run
+`npm run knowledge:reindex` once (locally, against the production database) so
+the knowledge base gets Gemini embeddings.
+
 ## Free-tier limits (honest version)
 
 - **Neon Free:** limited storage and compute hours per month; the database
@@ -334,6 +421,10 @@ Everything the suites create is deleted afterwards.
   stack, so the inviter copies the one-time link and sends it.
 - **No websockets:** live updates poll every 10 seconds in visible tabs
   instead (see [Analytics and live updates](#analytics-and-live-updates)).
+- **Latency from far away:** Neon and Vercel functions should sit in the same
+  region. Running the app locally against a distant Neon region, a page or
+  form submission can take several seconds, and the test suites have seen
+  occasional dropped database connections in that setup.
 - **No file storage service:** uploaded files are parsed in memory; only the
   extracted text and chunks are stored in Postgres. The original file is not kept.
 
@@ -345,4 +436,4 @@ Everything the suites create is deleted afterwards.
 - [x] **Phase 4** — knowledge base upload, extraction, chunking, embeddings
 - [x] **Phase 5** — Gemini RAG answers, citations, human handoff
 - [x] **Phase 6** — analytics, notifications, live updates, polish
-- [ ] **Phase 7** — unit, integration and cross-tenant security tests; deploy
+- [x] **Phase 7** — unit, integration, browser and cross-tenant security tests; CI; deployment guide

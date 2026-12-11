@@ -19,7 +19,8 @@
     "db:status": "prisma migrate status",
     "test": "vitest run tests/unit",
     "test:watch": "vitest",
-    "test:integration": "vitest run tests/integration --no-file-parallelism"
+    "test:integration": "vitest run tests/integration --no-file-parallelism",
+    "test:e2e": "playwright test"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",
